@@ -1,0 +1,85 @@
+# encoding: utf-8
+# Workbench IronPython 2.7. Filled in by dm_mcp.jobs.prepare().
+import os
+import json
+import traceback
+
+folder = u@@FOLDER@@
+steps = json.loads(r'''@@STEPS@@''')
+formats = @@FORMATS@@
+reader = @@READER@@
+
+
+def progress(message):
+    with open(os.path.join(folder, "progress.log"), "ab") as output:
+        output.write((message + u"\n").encode("utf-8"))
+
+
+def measure(index):
+    path = os.path.join(folder, "check_%03d.json" % index)
+    command = "measurement_path = u" + json.dumps(path) + "\n" + reader
+    geometry.SendCommand(Language="Python", Command=command)
+    if not os.path.isfile(path):
+        raise RuntimeError("No DesignModeler ACT readback for feature %d" % index)
+    with open(path) as stream:
+        data = json.load(stream)
+    os.remove(path)
+    if "error" in data:
+        raise RuntimeError(data["error"])
+    return data
+
+
+report = {"steps": [], "export_errors": {}}
+geometry = None
+editing = False
+try:
+    progress("Starting DesignModeler")
+    system = GetTemplate(TemplateName="Geometry").CreateSystem()
+    geometry = system.GetContainer(ComponentName="Geometry")
+    geometry.Edit(Interactive=False, IsSpaceClaimGeometry=False, IsDiscoveryGeometry=False)
+    editing = True
+    if any(s["plane"] == "XZ" for s in steps):
+        geometry.SendCommand(Language="Javascript", Command="agb.SetSessionUnits(agc.UnitMillimeter, agc.UnitDegree, agc.No);")
+        if "XZPlane" not in measure(0)["tree"]:
+            raise RuntimeError("Select the XZPlane convention in DesignModeler options before using XZ sketches or Y axes")
+    previous = 0.0
+    for i, step in enumerate(steps, 1):
+        name = step["name"]
+        progress(u"%d/%d %s" % (i, len(steps), name))
+        geometry.SendCommand(Language="Javascript", Command=step["script"])
+        data = measure(i)
+        if not data["tree"] or data["tree"][-1] != name:
+            raise RuntimeError(u"Expected feature %s was not generated" % name)
+        volume = sum(body["volume_mm3"] for body in data["bodies"])
+        change = volume - previous
+        if not data["bodies"] or volume <= 0:
+            raise RuntimeError(u"%s left no solid geometry" % name)
+        if (change >= 0 if step["operation"] == "cut" else change <= 0):
+            raise RuntimeError(u"%s did not %s material. Check intersections, direction and frozen bodies" %
+                               (name, "remove" if step["operation"] == "cut" else "add"))
+        report["steps"].append({"name": name, "delta_mm3": change, "body_count": len(data["bodies"])})
+        previous = volume
+    report.update(data)
+    report["volume_mm3"] = volume
+    report["body_count"] = len(data["bodies"])
+    for ext in formats:
+        progress("Exporting " + ext)
+        try:
+            filename = "dm_raw.stl" if ext == "stl" else "model." + ext
+            geometry.Export(FilePath=os.path.join(folder, filename))
+        except:
+            report["export_errors"][ext] = traceback.format_exc()
+    progress("Saving Workbench project")
+    geometry.Exit()
+    editing = False
+    Save(FilePath=os.path.join(folder, "model.wbpj"), Overwrite=False)
+    progress("Saved")
+except:
+    report["error"] = traceback.format_exc()
+    if editing:
+        try:
+            geometry.Stop()
+        except:
+            pass
+with open(os.path.join(folder, "readback.json"), "w") as output:
+    output.write(json.dumps(report))

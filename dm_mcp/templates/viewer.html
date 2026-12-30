@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>@@NAME@@ · DesignModeler</title>
+<style>
+*{box-sizing:border-box}
+body{--ink:#162f42;margin:0;font:14px "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:radial-gradient(ellipse at 48% 25%,#fcfdff,#e6ecf2);height:100dvh;overflow:hidden}
+#view{width:100%;height:100%;touch-action:none;cursor:grab;display:block}
+#view:active{cursor:grabbing}
+header,footer,nav,#axis{position:absolute}
+header{left:4vw;top:4vh;pointer-events:none}
+small{color:#126666;font-size:12px;letter-spacing:.13em;font-weight:650}
+h1{margin:7px 0 9px;font-size:clamp(20px,2.7vw,32px);letter-spacing:-.03em;max-width:74vw;overflow-wrap:anywhere}
+section{display:flex;flex-wrap:wrap;gap:5px 18px;color:#446074;font-variant-numeric:tabular-nums}
+nav{display:flex;gap:3px;left:50%;bottom:5vh;transform:translateX(-50%);background:#fff;border-radius:12px;box-shadow:0 4px 22px #192e4217;padding:5px}
+button{border:0;background:#fff;color:var(--ink);border-radius:8px;padding:9px 15px;font:inherit;cursor:pointer;white-space:nowrap}
+button:hover{background:#e8f0f4}button[aria-pressed=true]{background:#174760;color:white}
+#axis{right:3vw;bottom:3vh;width:110px;height:110px;pointer-events:none}
+footer{left:4vw;bottom:6vh;color:#50697c;font-size:12px;pointer-events:none}
+#error{position:absolute;top:45%;width:100%;text-align:center}
+@media(max-width:920px){footer{display:none}#axis{bottom:14vh;width:80px;height:80px}button{padding:8px 10px}nav{bottom:3vh}}
+</style>
+<canvas id="view" aria-label="三维几何模型"></canvas>
+<header><small>ANSYS &nbsp; / &nbsp; DESIGNMODELER</small><h1>@@NAME@@</h1>
+<section><span>@@COUNT@@ 个实体</span><span>@@SPANS@@ mm</span><span>@@VOLUME@@ mm³</span></section></header>
+<footer>拖动旋转　滚轮缩放　Shift + 拖动平移</footer>
+<canvas id="axis" width="220" height="220"></canvas>
+<nav aria-label="视图"><button>等轴测</button><button>俯视</button><button>前视</button><button>右视</button><button aria-pressed="true">轮廓线</button></nav>
+<div id="error" hidden>浏览器未启用 WebGL，请使用 Workbench 打开工程。</div>
+<script>
+"use strict";
+const canvas = document.querySelector("#view"), gl = canvas.getContext("webgl", {antialias:true});
+if (!gl) {document.querySelector("#error").hidden=false; throw Error("WebGL unavailable")}
+const bytes = Uint8Array.from(atob("@@MESH@@"), c=>c.charCodeAt(0));
+const file = new DataView(bytes.buffer), triangles = file.getUint32(80,true);
+const vertices=[], edges=new Map(), lines=[], low=[Infinity,Infinity,Infinity], high=low.map(v=>-v);
+function triple(start) {return [0,4,8].map(k=>file.getFloat32(start+k,true))}
+for(let i=0;i<triangles;i++) {
+  const start=84+50*i, n=triple(start), face=[12,24,36].map(k=>triple(start+k));
+  face.forEach((p,j)=>{
+    p.forEach((v,k)=>{low[k]=Math.min(low[k],v);high[k]=Math.max(high[k],v)});
+    vertices.push(...p,...n);
+    const q=face[(j+1)%3], key=[p.join(),q.join()].sort().join("/");
+    if(edges.has(key)) {
+      const other=edges.get(key);
+      if(other.reduce((s,x,k)=>s+x*n[k],0)<.86) lines.push(...p,0,0,0,...q,0,0,0);
+      edges.delete(key);
+    } else edges.set(key,n);
+  });
+}
+const center=low.map((v,k)=>(v+high[k])/2), diagonal=Math.hypot(...low.map((v,k)=>high[k]-v));
+const program=gl.createProgram();
+function shader(kind,source){
+  const s=gl.createShader(kind);
+  gl.shaderSource(s,source);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+  gl.attachShader(program,s);
+}
+shader(gl.VERTEX_SHADER,
+ "attribute vec3 pos,normal;uniform mat3 rot;uniform vec3 origin;uniform vec2 scale,pan;uniform float radius;varying vec3 n;"+
+ "void main(){vec3 v=rot*(pos-origin)/radius;n=rot*normal;gl_Position=vec4(v.xy*scale+pan,-v.z,1.);}");
+shader(gl.FRAGMENT_SHADER,
+ "precision mediump float;varying vec3 n;void main(){if(length(n)<0.1){gl_FragColor=vec4(.08,.19,.27,1.);return;}"+
+ "vec3 l=normalize(vec3(-.4,.8,.6));float d=max(dot(n,l),0.);float s=pow(max(dot(n,normalize(l+vec3(0.,0.,1.))),0.),20.);"+
+ "gl_FragColor=vec4(vec3(.19,.35,.44)+vec3(.38,.42,.43)*d+vec3(.15)*s+.08*n.y,1.);}");
+gl.linkProgram(program);
+if(!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+gl.useProgram(program); gl.enable(gl.DEPTH_TEST);gl.polygonOffset(1,1);
+const uniform=k=>gl.getUniformLocation(program,k);
+gl.uniform3fv(uniform("origin"),center);gl.uniform1f(uniform("radius"),diagonal);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(vertices.concat(lines)),gl.STATIC_DRAW);
+["pos","normal"].forEach((name,i)=>{
+  const id=gl.getAttribLocation(program,name);
+  gl.enableVertexAttribArray(id);gl.vertexAttribPointer(id,3,gl.FLOAT,false,24,i*12);
+});
+const buttons=[...document.querySelectorAll("button")], pi=Math.PI;
+let az,el,zoom,x,y,outline=true,drag=null;
+function draw(){
+  const w=canvas.width,h=canvas.height,c=Math.cos(az),s=Math.sin(az),u=Math.cos(el),v=Math.sin(el);
+  const rot=[c,-s*v,s*u, s,c*v,-c*u, 0,u,v];
+  gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.uniformMatrix3fv(uniform("rot"),false,rot);
+  const span=k=>high.reduce((sum,hi,i)=>sum+Math.abs(rot[3*i+k])*(hi-low[i]),0);
+  const r=zoom*diagonal*2*Math.min(.80*w/span(0),.58*h/span(1));
+  gl.uniform2f(uniform("scale"),r/w,r/h);gl.uniform2f(uniform("pan"),x,y);
+  gl.enable(gl.POLYGON_OFFSET_FILL);gl.drawArrays(gl.TRIANGLES,0,triangles*3);
+  gl.disable(gl.POLYGON_OFFSET_FILL);
+  if(outline)gl.drawArrays(gl.LINES,triangles*3,lines.length/6);
+  const a=document.querySelector("#axis").getContext("2d");
+  a.clearRect(0,0,220,220);a.lineWidth=4;a.font="600 22px Segoe UI";a.textAlign="center";
+  ["X","Y","Z"].forEach((label,k)=>{
+    const dx=rot[k*3],dy=-rot[k*3+1];
+    a.strokeStyle=a.fillStyle=["#ba493f","#128264","#2360ab"][k];
+    a.beginPath();a.moveTo(110,110);a.lineTo(110+dx*69,110+dy*69);a.stroke();
+    if(Math.hypot(dx,dy)>.1)a.fillText(label,110+dx*88,117+dy*88);
+  });
+}
+function preset(i){
+  [az,el]=[[pi/4,Math.asin(1/Math.sqrt(3))],[0,pi/2],[0,0],[pi/2,0]][i];
+  zoom=1;x=0;y=-.04;buttons.slice(0,4).forEach((b,j)=>b.setAttribute("aria-pressed",i===j));draw();
+}
+buttons.forEach((b,i)=>b.onclick=()=>{if(i<4)preset(i);else{outline=!outline;b.setAttribute("aria-pressed",outline);draw()}});
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};
+canvas.onlostpointercapture=()=>drag=null;
+canvas.onpointermove=e=>{
+  if(!drag)return;
+  const dx=e.clientX-drag[0],dy=e.clientY-drag[1];drag=[e.clientX,e.clientY];
+  if(e.shiftKey){x+=dx*2/innerWidth;y-=dy*2/innerHeight}
+  else{az+=dx*.009;el+=dy*.009;buttons.slice(0,4).forEach(b=>b.setAttribute("aria-pressed",false))}
+  draw();
+};
+canvas.onwheel=e=>{e.preventDefault();zoom=Math.max(.1,Math.min(20,zoom*Math.exp(-e.deltaY*.001)));draw()};
+function resize(){canvas.width=innerWidth*devicePixelRatio;canvas.height=innerHeight*devicePixelRatio;draw()}
+preset(/^#[0-3]$/.test(location.hash)?Number(location.hash[1]):0);window.onresize=resize;resize();
+</script>
+</html>

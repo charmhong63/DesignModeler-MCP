@@ -1,0 +1,17 @@
+{
+  "name": "空心阶梯轴",
+  "features": [
+    {
+      "kind": "revolve",
+      "name": "阶梯轴",
+      "plane": "XZ",
+      "axis": "u",
+      "profile": {
+        "kind": "polygon",
+        "points": [[0, 4], [90, 4], [90, 9], [68, 9], [68, 13], [22, 13], [22, 9], [0, 9]]
+      }
+    },
+    {"kind": "hole", "name": "横孔", "axis": "Y", "diameter": 5, "center": [45, 0, 0]}
+  ],
+  "exports": ["step"]
+}

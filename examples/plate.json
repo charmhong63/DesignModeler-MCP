@@ -1,0 +1,13 @@
+{
+  "name": "四孔轴承座底板",
+  "features": [
+    {"kind": "box", "name": "底板", "size": [100, 70, 8], "corner_radius": 8},
+    {"kind": "cylinder", "name": "Boss", "base": [50, 35, 8], "radius": 18, "height": 12},
+    {"kind": "hole", "name": "Bore", "center": [50, 35, 0], "diameter": 20},
+    {"kind": "hole", "center": [10, 10, 0], "diameter": 8},
+    {"kind": "hole", "center": [90, 10, 0], "diameter": 8},
+    {"kind": "hole", "center": [90, 60, 0], "diameter": 8},
+    {"kind": "hole", "center": [10, 60, 0], "diameter": 8}
+  ],
+  "exports": ["step", "x_t"]
+}
