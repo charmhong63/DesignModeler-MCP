@@ -2,8 +2,21 @@
 
 import json
 import math
+from pathlib import Path
 
-from .model import Box, Circle, Cylinder, Hole, Model, Polygon, Rectangle, Revolve, Step, operation
+from .model import (Box, Circle, Cylinder, Hole, ImportCAD, Loft, Model, Native, Polygon,
+                    Rectangle, Revolve, Step, Sweep, operation)
+
+
+def local_file(value, suffixes):
+    """Only read an explicitly supplied ordinary local file of a supported type."""
+    supplied = Path(value)
+    if not supplied.is_absolute() or str(supplied).startswith(("//", "\\\\")) or ":" in supplied.name:
+        raise ValueError("Use an absolute local path, without network shares or device paths")
+    path = supplied.resolve(strict=True)
+    if str(path).startswith(("//", "\\\\")) or not path.is_file() or path.suffix.lower() not in suffixes:
+        raise ValueError("Unexpected input file. Supported extensions: " + ", ".join(sorted(suffixes)))
+    return path
 
 
 def _number(value: float) -> str:
@@ -71,37 +84,83 @@ def _sketch(step):
     return step.plane, step.offset, step.profile
 
 
-def _feature(step: Step, index: int, *, scale=1.0, zx=False, prefix=""):
-    plane, offset, profile = _sketch(step)
+def _draw(plane, offset, profile, tag, scale, zx, path=None):
     # In the XZ convention u=X,v=Z, the sketch normal points towards -Y.
     swap = plane == "XZ" and zx
     sign = -1 if plane == "XZ" and not swap else 1
     api_plane = "ZX" if plane == "XZ" else plane
-    name = f"{prefix}F{index:03d}_{step.name or step.kind}"
     lines = [f"var pl = agb.Get{api_plane}Plane();"]
     if offset:
         lines.extend([
             "pl = agb.PlaneFromPlane(pl);",
             f"pl.AddTransform(agc.XformZOffset, {_number(offset * sign * scale)});",
-            f'pl.Name = "{prefix}Plane_{index:03d}";',
+            f'pl.Name = "Plane_{tag}";',
             "agb.Regen();",
         ])
-    lines += [
-        "agb.SetActivePlane(pl);",
-        "var sk = pl.NewSketch();",
-        f'sk.Name = "{prefix}Profile_{index:03d}";',
-        *_edges(profile, scale, swap),
-        "pl.EvalDimCons();",
-        "agb.Regen();",
-    ]
+    lines += ["agb.SetActivePlane(pl);", "var sk = pl.NewSketch();", f'sk.Name = "Profile_{tag}";']
+    if path is None:
+        lines.extend(_edges(profile, scale, swap))
+        if isinstance(profile, Rectangle) and not profile.corner_radius:
+            # Keep the four sides joined when driving dimensions are changed later.
+            horizontal, vertical = ("VerticalCon", "HorizontalCon") if swap else ("HorizontalCon", "VerticalCon")
+            lines.extend([
+                "for (var i=1; i<=4; i++) {",
+                "  var side = sk.Edges.Item(i), nextSide = sk.Edges.Item((i%4)+1);",
+                f"  if (i%2) pl.{horizontal}(side); else pl.{vertical}(side);",
+                "  pl.CoincidentCon(side.End, side.EndX, side.EndY, nextSide.Base, side.EndX, side.EndY);",
+                "}",
+            ])
+    else:
+        def point(p):
+            return ", ".join(_number(x * scale) for x in (p[::-1] if swap else p))
+        if path.arc_center is not None:
+            a, b = path.path[::-1] if swap else path.path
+            lines.append(f"sk.ArcCtrEdge({point(path.arc_center)}, {point(a)}, {point(b)});")
+        else:
+            lines.extend(f"sk.Line({point(a)}, {point(b)});" for a,b in zip(path.path, path.path[1:]))
+    return lines + ["pl.EvalDimCons();", "agb.Regen();"]
+
+
+def _feature(step: Step, index: int, *, scale=1.0, zx=False, prefix=""):
+    name = f"{prefix}F{index:03d}_{step.name or step.kind}"
+    tag = f"{prefix}{index:03d}"
+    if isinstance(step, Native):
+        payload = step.model_dump(mode="json", exclude_none=True)
+        if isinstance(step, ImportCAD):
+            payload["path"] = str(local_file(step.path, {".stp", ".step", ".x_t", ".x_b"}))
+        if step.kind == "named_selection":
+            name = step.name
+        return {"name": name, "operation": "native", "plane": None, "native": payload,
+                "script": "// ACT: " + json.dumps(payload, ensure_ascii=True)}
     op = operation(step)
     mode = "agc." + op.capitalize()
-    if isinstance(step, Revolve):
+    if isinstance(step, Loft):
+        lines = []
+        plane = step.plane
+        for j, section in enumerate(step.sections):
+            lines.extend(_draw(plane, section.offset, section.profile, f"{tag}_{j}", scale, zx))
+            lines.append(f"var section{j} = sk;")
+        lines.append(f"var feature = agb.Skin({mode}, agc.No, 0, 0);")
+        lines.extend(f"feature.AddBaseObject(section{j});" for j in range(len(step.sections)))
+    else:
+        plane, offset, profile = _sketch(step)
+        swap = plane == "XZ" and zx
+        sign = -1 if plane == "XZ" and not swap else 1
+        lines = _draw(plane, offset, profile, tag, scale, zx)
+    if isinstance(step, Sweep):
+        lines.append("var sweepProfile = sk;")
+        lines.extend(_draw(step.path_plane, step.path_offset, None, tag+"_path", scale, zx, path=step))
+        align = "AlignTangent" if step.alignment == "tangent" else "AlignGlobal"
+        cmd = (f"agb.Sweep({mode}, sweepProfile, sk, agc.{align}, {_number(step.scale)}, "
+               f"{_number(step.turns)}, agc.No, 0, 0)")
+        if step.path_plane == "XZ":
+            plane = "XZ"
+    elif isinstance(step, Revolve):
         axis = "GetXAxis" if (step.axis == "u") != swap else "GetYAxis"
         direction = "DirNormal" if step.angle > 0 else "DirReversed"
         cmd = (f"agb.Revolve({mode}, sk, pl.{axis}(), agc.{direction}, "
                f"{_number(abs(step.angle))}, 0, agc.No, 0, 0)")
-    else:
+    elif not isinstance(step, Loft):
         if isinstance(step, Box):
             depth = step.size[2]
         elif isinstance(step, Cylinder):
@@ -114,7 +173,9 @@ def _feature(step: Step, index: int, *, scale=1.0, zx=False, prefix=""):
             direction = "DirNormal" if depth * sign > 0 else "DirReversed"
             extent = f"agc.{direction}, agc.ExtentFixed, {_number(abs(depth) * scale)}"
         cmd = f"agb.Extrude({mode}, sk, {extent}, agc.ExtentFixed, 0, agc.No, 0, 0)"
-    lines.extend([f"var feature = {cmd};", f"feature.Name = {json.dumps(name)};", "agb.Regen();"])
+    if not isinstance(step, Loft):
+        lines.append(f"var feature = {cmd};")
+    lines.extend([f"feature.Name = {json.dumps(name)};", "agb.Regen();"])
     return {"name": name, "operation": op, "plane": plane, "script": "\n".join(lines)}
 
 
@@ -127,7 +188,8 @@ def compile_live(features: list[Step], first: int, mm_per_unit: float, zx: bool)
 def compile_model(model: Model) -> list[dict]:
     steps = [_feature(s, i) for i, s in enumerate(model.features, 1)]
     units = "agb.SetSessionUnits(agc.UnitMillimeter, agc.UnitDegree, agc.No);"
-    steps[0]["script"] = units + "\n" + steps[0]["script"]
+    if "native" not in steps[0]:
+        steps[0]["script"] = units + "\n" + steps[0]["script"]
     return steps
 
 

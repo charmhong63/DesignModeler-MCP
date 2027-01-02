@@ -9,10 +9,14 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
+from zipfile import ZipFile, ZIP_DEFLATED
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -22,6 +26,7 @@ if __name__ == "__main__":
 from pydantic import TypeAdapter
 
 from dm_mcp.jscript import compile_live
+from dm_mcp.jobs import OUTPUT
 from dm_mcp.model import Step
 
 SESSION_ID = re.compile(r"([1-9]\d{0,9})-([0-9a-f]{16})")
@@ -147,11 +152,78 @@ def _connections(pid=None):
                 continue
 
 
+def _digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _backup_project(user_files, dest):
+    # Copy only the associated saved Workbench project. Never traverse junctions.
+    import stat
+    if not user_files:
+        raise ValueError("No saved project. The current geometry checkpoint is available.")
+    users = Path(user_files)
+    root = users.parent
+    if users.name.lower() != "user_files" or not root.name.lower().endswith("_files"):
+        raise ValueError("Cannot establish the current Workbench project path")
+    project = root.with_name(root.name[:-6] + ".wbpj")
+    def check(p):
+        if p.is_symlink() or getattr(p.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Cannot back up linked project files")
+    check(root)
+    check(project)
+    if root.resolve() in dest.resolve().parents:
+        raise ValueError("Choose DM_MCP_OUTPUT outside the project directory")
+    temp = dest / "project.tmp"
+    def propagate(error):
+        raise error
+    with ZipFile(temp, "x", compression=ZIP_DEFLATED, compresslevel=2) as archive:
+        archive.write(project, project.name)
+        for base, dirs, names in os.walk(root, onerror=propagate):
+            for entry in dirs:
+                check(Path(base)/entry)
+            for name in names:
+                p = Path(base)/name
+                if name.lower() in (".lock", ".project_cache"):
+                    continue
+                check(p)
+                if p.is_file():
+                    archive.write(p, p.relative_to(root.parent).as_posix())
+    archive_path = dest / "project.zip"
+    temp.replace(archive_path)
+    return str(archive_path)
+
+
+def _checkpoint(payload, params, meta):
+    root = OUTPUT / "live" / meta["session_id"]
+    if params["action"] == "undo":
+        key = params["checkpoint_id"]
+        if not re.fullmatch("[0-9a-f]{24}", key):
+            raise ValueError("Invalid checkpoint ID")
+        prior = root / key
+        record = json.loads((prior / "state.json").read_text(encoding="utf-8"))
+        source = prior / "geometry.agdb"
+        if (record["session_id"] != meta["session_id"] or
+                record["after"] != params["revision"] or source.resolve().parent != prior or
+                record["digest"] != _digest(source)):
+            raise ValueError("Checkpoint does not match the current session and revision")
+        payload["restore"] = str(source)
+    key = secrets.token_hex(12)
+    dest = root / key
+    dest.mkdir(parents=True, exist_ok=False)
+    payload["checkpoint"] = str(dest / "geometry.agdb")
+    return dest
+
+
 def _invoke(params, meta, wb, app, folder):
     action = params["action"]
     if meta["busy"]:
         raise RuntimeError("DesignModeler is busy. Finish the current operation or dialog first.")
-    if action in {"apply", "depth"} and meta["read_only"]:
+    editing = action in {"apply", "depth", "sketch", "save", "undo"}
+    if editing and meta["read_only"]:
         raise RuntimeError("The selected DesignModeler is read-only.")
     unit = meta["unit"]
     if unit not in MM_PER_UNIT:
@@ -162,10 +234,10 @@ def _invoke(params, meta, wb, app, folder):
                "view": params.get("view", "current"), "folder": str(folder), "steps": []}
     if action == "apply":
         features = TypeAdapter(list[Step]).validate_python(params["features"])
-        needs_xz = any(getattr(f, "plane", "") == "XZ" or getattr(f, "axis", "") == "Y"
+        needs_xz = any(getattr(f, "plane", "") == "XZ" or getattr(f,"path_plane","") == "XZ" or getattr(f, "axis", "") == "Y"
                        for f in features)
         zx = needs_xz and _is_zx(app.BatchMgr.GetZXPlane())
-        if any(f.kind == "revolve" for f in features) and app.Modeler.Units.AngleUnit != "Degree":
+        if any(f.kind in ("revolve", "circular_pattern") for f in features) and app.Modeler.Units.AngleUnit != "Degree":
             raise RuntimeError("Set the current angle unit to degrees before revolving.")
         steps = compile_live(features, meta["feature_count"] + 1, factor, zx=zx)
         for index, step in enumerate(steps):
@@ -175,18 +247,53 @@ def _invoke(params, meta, wb, app, folder):
     elif action == "depth":
         payload["feature_id"] = params["feature_id"]
         payload["depth_mm"] = params["depth_mm"]
-
-    source = (Path(__file__).parent / "templates/live_act.py").read_text(encoding="utf-8")
+    elif action in {"topology","select"}:
+        payload.update(entity=params["entity"], selection=params.get("selection") or {},
+                       offset=params.get("offset",0),limit=params.get("limit",100))
+    elif action == "sketch":
+        payload["edit"] = params["edit"]
+    elif action == "save":
+        payload["mode"] = params["mode"]
+    if editing:
+        dest = _checkpoint(payload, params, meta)
+    templates = Path(__file__).parent / "templates"
+    source = "\n".join((templates / name).read_text(encoding="utf-8") for name in ("native.py","live_act.py"))
     (folder / "input.json").write_text(json.dumps(payload, allow_nan=False), encoding="ascii")
     driver = folder / "live_act.py"
     driver.write_text(source.replace("__DM_MCP_INPUT__", "u" + json.dumps(str(folder / "input.json"))),
                       encoding="ascii")
     addin = _indexed(wb.AddinManager, "Addin", "AAPWBAddin")
-    addin.ExecuteCommandFile("", str(driver))
+    try:
+        addin.ExecuteCommandFile("", str(driver))
+    except Exception as exc:
+        message = "DesignModeler connection interrupted. Inspect the editor before retrying."
+        if editing and Path(payload["checkpoint"]).is_file():
+            message += " Pre-edit geometry: " + payload["checkpoint"]
+        raise RuntimeError(message) from exc
     output = folder / "response.json"
     if not output.exists():
         raise RuntimeError("No ACT response. Inspect the DesignModeler window before retrying.")
     result = json.loads(output.read_text(encoding="utf-8"))
+    if action == "export_mesh_source" and result["status"] == "exported":
+        path = Path(params["target"])
+        if path.name != "input.x_t" or path.resolve().parent.parent != OUTPUT:
+            raise ValueError("Invalid mesh source directory")
+        with path.open("xb") as dst, (folder/"input.x_t").open("rb") as src:
+            shutil.copyfileobj(src,dst)
+    if editing:
+        checkpoint = Path(payload["checkpoint"])
+        if checkpoint.exists() and checkpoint.stat().st_size:
+            result.update(checkpoint_id=dest.name, geometry_backup=str(checkpoint))
+            record = {"session_id":meta["session_id"], "before":params["revision"],
+                      "after":result.get("revision"), "digest":_digest(checkpoint)}
+            (dest / "state.json").write_text(json.dumps(record), encoding="utf-8")
+            if payload.get("mode") == "backup" and result["status"] == "backed_up":
+                try:
+                    result["project_backup"] = _backup_project(result.get("user_files"),dest)
+                except (OSError,ValueError) as exc:
+                    result.update(status="partial", error=str(exc))
+        elif not any(dest.iterdir()):
+            dest.rmdir()
     if action == "view" and "error" not in result:
         png = (folder / "viewport.png").read_bytes()
         if not png.startswith(b"\x89PNG\r\n\x1a\n"):

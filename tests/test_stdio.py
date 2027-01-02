@@ -29,6 +29,70 @@ async def connect(output):
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_drawing_and_advanced_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with connect(tmp) as client:
+                drawing = await client.call_tool("dm_drawing", {"path":str(jobs.ROOT/"examples/channel.dxf")})
+                self.assertFalse(drawing.isError, drawing.content)
+                self.assertEqual(drawing.structuredContent["contours"],3)
+                for name in ["bracket","elbow","loft","cavity"]:
+                    recipe = (await client.call_tool("dm_example",{"example":name})).structuredContent
+                    validation = await client.call_tool("dm_build",dict(recipe,dry_run=True))
+                    self.assertFalse(validation.isError,validation.content)
+                    self.assertIn("// ACT: ",validation.structuredContent["script"])
+                for tool,args in [
+                    ("dm_cfd", {"flow":{"element_size_mm":1}}),
+                    ("dm_cfd", {"job_id":"not-a-job","session_id":"bad","revision":"bad","flow":{"element_size_mm":1}}),
+                    ("dm_live_apply", {"session_id":"bad","revision":"stale",
+                                       "features":[{"kind":"fillet","edges":{},"radius":1}]}),
+                ]:
+                    self.assertTrue((await client.call_tool(tool,args)).isError)
+            self.assertEqual(list(Path(tmp).iterdir()),[])
+
+    @unittest.skipUnless(os.getenv("DM_MCP_TEST_ANSYS") == "1", "Set DM_MCP_TEST_ANSYS=1 for a native build")
+    async def test_cavity_with_shared_topology_and_preview(self):
+        with tempfile.TemporaryDirectory(prefix="dm_cavity_") as tmp:
+            async with connect(tmp) as client:
+                recipe = (await client.call_tool("dm_example", {"example": "cavity"})).structuredContent
+                reply = await client.call_tool("dm_build", {**recipe, "wait_seconds": 0})
+                while not reply.isError and reply.structuredContent["status"] in ("starting", "running"):
+                    job = reply.structuredContent["job_id"]
+                    reply = await client.call_tool("dm_job", {"job_id": job, "wait_seconds": 20})
+                self.assertFalse(reply.isError, reply.content)
+                result = reply.structuredContent
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(result["body_count"], 2)
+                self.assertAlmostEqual(result["volume_mm3"], 30 * 25 * 20, places=5)
+                self.assertAlmostEqual(max(b["volume_mm3"] for b in result["bodies"]), 26 * 21 * 16, places=5)
+                for key in ("agdb", "step", "x_t", "stl_mm", "preview"):
+                    self.assertGreater(Path(result["files"][key]).stat().st_size, 0)
+
+    @unittest.skipUnless(os.getenv("DM_MCP_TEST_CFD") == "1","Set DM_MCP_TEST_CFD=1 for DXF, Meshing and Fluent")
+    async def test_drawing_to_fluent(self):
+        with tempfile.TemporaryDirectory(prefix="dm_flow_") as tmp:
+            async with connect(tmp) as client:
+                async def build(tool,**kwargs):
+                    result = await client.call_tool(tool,kwargs)
+                    self.assertFalse(result.isError,result.content)
+                    info = result.structuredContent
+                    while info["status"] in ("starting","running"):
+                        reply = await client.call_tool("dm_job",{"job_id":info["job_id"],"wait_seconds":25})
+                        self.assertFalse(reply.isError,reply.content)
+                        info = reply.structuredContent
+                    self.assertEqual(info["status"],"completed",info)
+                    return info
+                shape = await build("dm_drawing",path=str(jobs.ROOT/"examples/channel.dxf"),build=True)
+                self.assertAlmostEqual(shape["volume_mm3"],10*(2000-15.25*math.pi),places=5)
+                flow = dict(element_size_mm=1.5,inlet="min_x",outlet="max_x",velocity_m_s=.025,iterations=220)
+                mesh = await build("dm_cfd",job_id=shape["job_id"],flow=flow)
+                self.assertGreater(mesh["nodes"],0)
+                self.assertGreater(mesh["elements"],0)
+                for key in ("case","data","mesh","project","transcript"):
+                    self.assertGreater(Path(mesh["files"][key]).stat().st_size,0)
+                self.assertGreater(mesh["solver"]["iterations_run"],0)
+                self.assertGreater(mesh["solver"]["inlet_kg_s"],0)
+                self.assertTrue(math.isfinite(mesh["solver"]["pressure_drop_pa"]))
+
     async def test_discover_validate_and_reject(self):
         with tempfile.TemporaryDirectory() as tmp:
             async with connect(tmp) as client:
@@ -36,7 +100,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(tools), {"dm_info", "dm_build", "dm_example", "dm_list",
                                               "dm_preview", "dm_job", "dm_open",
                                               "dm_live_sessions", "dm_live_attach", "dm_live_apply",
-                                              "dm_live_depth", "dm_live_view"})
+                                              "dm_live_depth", "dm_live_view", "dm_live_topology",
+                                              "dm_live_select", "dm_live_save", "dm_live_undo",
+                                              "dm_live_sketch", "dm_drawing", "dm_cfd"})
                 self.assertNotIn("prefixItems", json.dumps(tools["dm_build"].inputSchema))
                 self.assertEqual((await client.call_tool("dm_info")).structuredContent["units"], "mm, deg")
                 example = (await client.call_tool("dm_example")).structuredContent
@@ -207,6 +273,36 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     restored = (await fresh.call_tool("dm_live_attach", {"pid": pid})).structuredContent
                     self.assertEqual(restored["session_id"], session)
                     self.assertEqual(restored["revision"], part["revision"])
+                    async def live(tool, **kwargs):
+                        reply = await fresh.call_tool("dm_live_" + tool, dict(session_id=session, **kwargs))
+                        self.assertFalse(reply.isError,reply.content)
+                        return reply.structuredContent
+                    top = await live("topology", entity="edge",selection={"center":[0,0,6]})
+                    self.assertEqual(top["total"],1)
+                    ids = [top["entities"][0]["id"]]
+                    picked = await live("select",entity="edge",revision=part["revision"],selection={"ids":ids})
+                    self.assertEqual(picked["selected_ids"],ids)
+                    rounded = await live("apply",revision=part["revision"],
+                                         features=[{"kind":"fillet","edges":{"ids":ids},"radius":1}])
+                    self.assertEqual(rounded["status"],"applied",rounded)
+                    self.assertLess(rounded["volume_mm3"],part["volume_mm3"])
+                    undo = await live("undo",revision=rounded["revision"],checkpoint_id=rounded["checkpoint_id"])
+                    self.assertEqual(undo["status"],"restored",undo)
+                    self.assertAlmostEqual(undo["volume_mm3"],part["volume_mm3"],places=5)
+                    self.assertEqual(undo["feature_count"],part["feature_count"])
+                    edit = dict(action="horizontal_dim",sketch_id=undo["sketches"][0]["sketch_id"],
+                                edges=[4,2],points=[[0,35],[100,35]],location=[50,80],value=110)
+                    width = await live("sketch", revision=undo["revision"],edit=edit)
+                    self.assertEqual(width["status"],"applied",width.get("error"))
+                    self.assertAlmostEqual(width["volume_mm3"],expected+10*70*12,places=4)
+                    self.assertTrue(Path(width["geometry_backup"]).is_file())
+                    sketch = width["sketches"][0]
+                    self.assertAlmostEqual(sketch["edges"][0]["end_mm"][0], 110)
+                    resize = dict(action="set", sketch_id=sketch["sketch_id"],
+                                  dimension=sketch["dimensions"][0]["name"], value=105)
+                    changed = await live("sketch", revision=width["revision"], edit=resize)
+                    self.assertEqual(changed["status"], "applied", changed.get("error"))
+                    self.assertAlmostEqual(changed["volume_mm3"], expected + 5*70*12, places=4)
             finally:
                 (folder / "stop").touch()
                 await asyncio.to_thread(proc.wait, timeout=50)

@@ -72,7 +72,12 @@ def check_result(folder: Path, exit_code: int) -> dict:
 def _complete(exe: Path, folder: Path):
     start = time.monotonic()
     try:
-        result = check_result(folder, run_batch(exe, folder))
+        exit_code = run_batch(exe, folder)
+        if json.loads((folder/"model.json").read_text(encoding="utf-8")).get("kind") == "cfd":
+            from dm_mcp.cfd import finish
+            result = finish(exe, folder, exit_code)
+        else:
+            result = check_result(folder, exit_code)
     except Exception as error:
         result = {"status": "failed", "error": str(error)}
     result["elapsed_seconds"] = round(time.monotonic() - start, 2)

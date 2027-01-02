@@ -64,7 +64,7 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--example", choices=["plate", "shaft"], default="plate")
+    parser.add_argument("--example", choices=["plate", "shaft", "bracket", "elbow", "loft", "cavity"], default="plate")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print JScript without launching Ansys")
     parser.add_argument("--job", help="Check an existing job instead of starting a new build")
     parser.add_argument("--live", action="store_true", help="List and inspect open editors without modifying geometry")

@@ -29,8 +29,14 @@ class ModelTests(unittest.TestCase):
             steps = compile_model(model)
             self.assertIn("UnitMillimeter", steps[0]["script"])
             for i, step in enumerate(steps, 1):
-                self.assertTrue(step["name"].startswith(f"F{i:03d}_"))
-                self.assertTrue(step["script"].endswith("agb.Regen();"))
+                if step.get("native",{}).get("kind") == "named_selection":
+                    self.assertEqual(step["name"],step["native"]["name"])
+                else:
+                    self.assertTrue(step["name"].startswith(f"F{i:03d}_"))
+                if "native" in step:
+                    self.assertEqual(json.loads(step["script"].removeprefix("// ACT: ")),step["native"])
+                else:
+                    self.assertTrue(step["script"].endswith("agb.Regen();"))
                 self.assertTrue(step["script"].isascii())
 
     def test_reject_invalid_inputs(self):

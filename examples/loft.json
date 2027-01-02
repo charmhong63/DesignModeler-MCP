@@ -1,0 +1,9 @@
+{
+  "name": "渐变接头",
+  "features": [
+    {"kind":"loft","sections":[{"offset":0,"profile":{"kind":"circle","radius":18}},{"offset":25,"profile":{"kind":"circle","radius":14}},{"offset":45,"profile":{"kind":"circle","radius":10}}]},
+    {"kind":"named_selection","entity":"face","name":"inlet","selection":{"normal":[0,0,-1],"expected":1}},
+    {"kind":"named_selection","entity":"face","name":"outlet","selection":{"normal":[0,0,1],"expected":1}}
+  ],
+  "exports": ["step", "x_t"]
+}

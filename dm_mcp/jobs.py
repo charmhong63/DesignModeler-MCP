@@ -44,7 +44,8 @@ def prepare(model: Model, folder: Path):
     templates = PACKAGE / "templates"
     journal = (templates / "build.wbjn").read_text(encoding="utf-8")
     values = {
-        "STEPS": steps, "FORMATS": model.exports + (["stl"] if model.preview else []), "FOLDER": str(folder),
+        "STEPS": json.dumps(steps), "FORMATS": model.exports + (["stl"] if model.preview else []), "FOLDER": str(folder),
+        "NATIVE": (templates / "native.py").read_text(encoding="utf-8") if any("native" in s for s in steps) else "",
         "READER": (templates / "measure.py").read_text(encoding="utf-8")
     }
     journal = re.sub(r"@@(\w+)@@", lambda m: json.dumps(values[m[1]]), journal)
@@ -75,13 +76,46 @@ def submit(model: Model) -> str:
     job_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4)
     folder = OUTPUT / job_id
     prepare(model, folder)
+    return _launch(exe, folder)
+
+
+def submit_cfd(job_id, flow):
+    from .cfd import prepare as prepare_mesh
+    source, exe = folder_for(job_id), _require_workbench()
+    folder = OUTPUT / (datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4))
+    prepare_mesh(source, folder, exe, flow)
+    return _launch(exe, folder)
+
+
+async def submit_live_cfd(session_id, revision, flow):
+    from . import live, cfd
+    from tempfile import TemporaryDirectory
+    exe = _require_workbench()
+    if flow.iterations and not cfd.fluent_path(exe).is_file():
+        raise ValueError("Fluent not found for the selected Workbench installation")
+    folder = OUTPUT / (datetime.now().strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4))
+    OUTPUT.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=OUTPUT,prefix=".mesh-") as tmp:
+        path = Path(tmp)/"input.x_t"
+        result = await live.request("export_mesh_source",session_id=session_id,revision=revision,target=str(path))
+        if result.get("status") != "exported":
+            return result
+        if flow.iterations and result["body_count"] != 1:
+            raise ValueError("The Fluent preset requires a single extracted fluid volume")
+        folder.mkdir()
+        geometry = path.replace(folder/path.name)
+    cfd.prepare_journal(folder,geometry,flow,source_session_id=session_id,source_revision=revision)
+    return _launch(exe,folder)
+
+
+def _launch(exe, folder):
     # Execution continues between tool calls. Some Windows clients terminate
     # the entire process tree on disconnect, so status also checks the worker lock.
     with (folder / "worker.log").open("wb") as log:
         subprocess.Popen([sys.executable, "-I", str(PACKAGE / "worker.py"), str(exe), str(folder)],
                          cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          creationflags=subprocess.CREATE_NO_WINDOW)
-    return job_id
+    return folder.name
 
 
 def _load(path: Path):
@@ -121,7 +155,7 @@ def status(folder: Path) -> dict:
                     "Build worker exited without reporting. Keep the MCP client connected until completion. "
                     "Use dm_job(include_model=true) to recover the input for a new build. See worker.log."
                 ))
-        elif age > 360:
+        elif age > (960 if (folder / "solve.jou").exists() else 360):
             result.update(status="failed", error="Worker stopped reporting. See worker.log and workbench.log")
     if (log := folder / "progress.log").is_file():
         lines = log.read_text(encoding="utf-8", errors="replace").splitlines()

@@ -1,0 +1,14 @@
+{
+  "name": "阵列安装座",
+  "features": [
+    {"kind":"box","operation":"frozen","size":[40,20,8],"corner":[10,15,0]},
+    {"kind":"cylinder","operation":"frozen","base":[30,25,-2],"radius":6,"height":12},
+    {"kind":"boolean","mode":"subtract","targets":{"indices":[1]},"tools":{"indices":[2]}},
+    {"kind":"fillet","edges":{"center":[10,15,4],"expected":1},"radius":3},
+    {"kind":"chamfer","edges":{"center":[50,35,4],"expected":1},"distance":2},
+    {"kind":"linear_pattern","bodies":{"indices":[1]},"displacement":[60,0,0],"copies":1},
+    {"kind":"mirror","plane":"YZ","bodies":{"indices":[2]}},
+    {"kind":"circular_pattern","axis":"Z","angle":180,"copies":1,"bodies":{"all":true,"expected":3}}
+  ],
+  "exports": ["step", "x_t"]
+}

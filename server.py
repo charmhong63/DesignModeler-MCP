@@ -10,9 +10,9 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from dm_mcp import jobs, live
+from dm_mcp import jobs, live, cfd
 from dm_mcp.jscript import combined_script, compile_model
-from dm_mcp.model import Length, Model, Step
+from dm_mcp.model import Entity, Length, Model, Pick, SketchEdit, Step
 
 mcp = FastMCP(
     "DesignModeler",
@@ -20,6 +20,8 @@ mcp = FastMCP(
         "Use dm_info and dm_example for discovery. Work in mm and degrees. "
         "For an open editor use dm_live_sessions and dm_live_attach. Check the target and current geometry. "
         "Use its session_id and latest revision with dm_live_apply or dm_live_depth. "
+        "Use dm_live_topology to resolve exact geometry and check match counts. Entity IDs expire on regeneration. "
+        "Get explicit user intent before saving, undoing, or running a solver. "
         "Inspect partial or conflicting results before editing. Never substitute a batch build for a live edit. "
         "For a separate project use dm_build with the complete ordered recipe. If starting or running, "
         "poll dm_job(wait_seconds=20) until completed, partial or failed. Never resubmit a running job. "
@@ -42,10 +44,12 @@ def dm_info() -> dict[str, Any]:
         "workbench_found": exe is not None and sys.platform == "win32",
         "executable": str(exe) if exe else None, "output": str(jobs.OUTPUT),
         "mode": "dm_live_attach for an open editor, dm_build for an isolated batch project",
-        "units": "mm, deg", "features": ["box", "cylinder", "hole", "extrude", "revolve"],
+        "units": "mm, deg", "features": list(Model.model_json_schema()["properties"]["features"]["items"]["discriminator"]["mapping"]),
         "profiles": ["circle", "rectangle", "polygon"],
+        "imports": ["step","stp","x_t","x_b","dxf"],
+        "fluent_found": bool(exe and cfd.fluent_path(exe).is_file()),
         "files": ["wbpj", "agdb", "step", "x_t", "iges", "stl_mm", "preview.html"],
-        "examples": ["plate", "shaft"],
+        "examples": ["plate", "shaft", "bracket", "elbow", "loft", "cavity"],
     }
 
 
@@ -59,10 +63,63 @@ async def dm_live_sessions() -> dict[str, Any]:
 async def dm_live_attach(pid: Annotated[int, Field(gt=0)] | None = None) -> dict[str, Any]:
     """Read a fresh snapshot from an already open editor. Omit pid only for a single window.
 
-    Returns feature IDs, editable depth_mm, bodies, session_id and revision. Call again to see manual edits.
+    Returns feature IDs, editable depth_mm, sketches, dimensions, bodies, session_id and revision. Call again to see manual edits.
     No new project, permanent connection or save. Use this before modifying an open model.
     """
     return await live.request("attach", pid=pid)
+
+
+@mcp.tool(annotations=READ)
+async def dm_live_topology(session_id: str, entity: Entity, selection: Pick | None = None,
+                           offset: Annotated[int,Field(ge=0)] = 0,
+                           limit: Annotated[int,Field(ge=1,le=500)] = 100) -> dict[str, Any]:
+    """List body, face, edge or vertex IDs with coordinates, bounds and adjacency. Results include the current revision.
+
+    Filter by centroid, normal, one-based body position or ids. Indices are one-based within the requested body
+    (global if omitted). Requery after edits. Use expected=1 when an edit should target a single match.
+    """
+    return await live.request("topology", session_id=session_id, entity=entity, offset=offset, limit=limit,
+                              selection=selection.model_dump(mode="json",exclude_none=True) if selection else None)
+
+
+@mcp.tool(annotations=LOCAL)
+async def dm_live_select(session_id: str, revision: str, entity: Entity,
+                         selection: Pick | None = None) -> dict[str, Any]:
+    """Highlight matching geometry in the editor. Omitting selection clears the current highlight."""
+    return await live.request("select", session_id=session_id, revision=revision, entity=entity,
+                              selection=selection.model_dump(mode="json",exclude_none=True) if selection else None)
+
+
+@mcp.tool(annotations=EDIT)
+async def dm_live_sketch(session_id: str, revision: str, edit: SketchEdit, fit: bool = True) -> dict[str, Any]:
+    """Edit a sketch from dm_live_attach. Set a driving dimension by name or add a dimension/constraint.
+
+    Edge positions are one-based within the sketch. Pick points and label location use local sketch coordinates.
+    Use a fresh revision after each edit. Review dependent features if the sketch is overconstrained.
+    """
+    return await live.request("sketch", session_id=session_id, revision=revision, fit=fit,
+                              edit=edit.model_dump(mode="json",exclude_none=True))
+
+
+@mcp.tool(annotations=EDIT)
+async def dm_live_save(session_id: str, revision: str,
+                       mode: Literal["backup","geometry","project"] = "backup") -> dict[str, Any]:
+    """Backup the current native .agdb plus a zip of the last saved project, or explicitly save in place.
+
+    geometry overwrites an existing linked .agdb. project requests a Workbench project save (asynchronous)
+    and requires the project to have been saved before. Confirm completion in Workbench.
+    """
+    return await live.request("save",session_id=session_id,revision=revision,mode=mode)
+
+
+@mcp.tool(annotations=EDIT)
+async def dm_live_undo(session_id: str, revision: str, checkpoint_id: str) -> dict[str, Any]:
+    """Restore native geometry before one MCP edit in the SAME open editor. Replaces unsaved geometry.
+
+    Use the checkpoint_id returned by that edit and its post-edit revision. Reattach afterwards as IDs can
+    change. The undo also returns a checkpoint. Does not revert other systems or write over the project.
+    """
+    return await live.request("undo", session_id=session_id,revision=revision,checkpoint_id=checkpoint_id)
 
 
 @mcp.tool(annotations=EDIT)
@@ -73,7 +130,8 @@ async def dm_live_apply(session_id: str, revision: str,
 
     Use the latest session_id and revision. Submit ONLY new features in mm. A cut or hole may be first
     when the open model contains material. This changes the unsaved live model. Successful earlier steps
-    persist if a later step fails. On conflict or partial results, inspect before proceeding. Never retry blindly.
+    persist if a later step fails. A geometry checkpoint is recorded first. On conflicts or partial results,
+    inspect before proceeding. For operations on existing geometry use picks from dm_live_topology.
     """
     return await live.request("apply", session_id=session_id, revision=revision, fit=fit,
                               features=[s.model_dump(mode="json") for s in features])
@@ -102,8 +160,8 @@ async def dm_live_view(session_id: str, view: Literal["current", "iso", "top", "
 
 
 @mcp.tool(annotations=READ)
-def dm_example(example: Literal["plate", "shaft"] = "plate") -> dict[str, Any]:
-    """Get editable dm_build arguments for a rounded mounting plate with a boss or a hollow stepped shaft."""
+def dm_example(example: Literal["plate", "shaft", "bracket", "elbow", "loft", "cavity"] = "plate") -> dict[str, Any]:
+    """Get an editable recipe for a plate, shaft, patterned bracket, hollow elbow, loft or filled cavity."""
     path = jobs.ROOT / "examples" / f"{example}.json"
     return {"model": json.loads(path.read_text(encoding="utf-8"))}
 
@@ -116,7 +174,7 @@ async def dm_build(model: Model, dry_run: bool = False, wait_seconds: Wait = 40)
     distances. Holes default to through_all in both directions. To make a slot, extrude
     a rectangle with corner_radius equal to half its smaller side, with operation cut.
     Frozen bodies stay separate and cannot be cut. dry_run validates inputs and returns
-    JScript without launching Ansys. Stay connected and poll dm_job for starting/running results.
+    JScript and an ACT plan without launching Ansys. Stay connected and poll dm_job for starting/running results.
     """
     if dry_run:
         steps = compile_model(model)
@@ -133,6 +191,45 @@ async def dm_job(job_id: str, wait_seconds: Wait = 0, include_model: bool = Fals
     partial means the native project was saved but a requested export or preview failed.
     """
     return await jobs.wait_for(job_id, wait_seconds, include_model)
+
+
+@mcp.tool(annotations=LOCAL)
+async def dm_drawing(path: str, depth_mm: Length | None = None, layer: str | None = None,
+                     unit: Literal["mm","cm","m","in"] | None = None,
+                     chord_mm: Length = 0.05, build: bool = False, wait_seconds: Wait = 0) -> dict[str, Any]:
+    """Reconstruct one planar DXF section as an editable model. Supply the absolute local .dxf path.
+
+    Read DXF thickness or give depth_mm. Check units and layers. Circles stay exact and nested loops become
+    cuts. Curves other than circles are discretized. Review the model before using dm_build, or set build=true
+    to create a separate project immediately. Returns a job_id when building.
+    """
+    from dm_mcp.drawing import parse
+    recipe = await asyncio.to_thread(parse, path=path, depth_mm=depth_mm, layer=layer, unit=unit, chord_mm=chord_mm)
+    if build:
+        job_id = jobs.submit(Model.model_validate(recipe["model"]))
+        return {**recipe,**await jobs.wait_for(job_id,wait_seconds)}
+    return recipe
+
+
+@mcp.tool(annotations=LOCAL)
+async def dm_cfd(flow: cfd.Flow, job_id: str | None = None, session_id: str | None = None,
+                 revision: str | None = None, wait_seconds: Wait = 0) -> dict[str, Any]:
+    """Mesh a completed geometry job (job_id) or a live solid snapshot (session_id AND revision).
+
+    Set iterations=0 for mesh only. Positive iterations run steady laminar air with a velocity inlet,
+    zero-gauge pressure outlet and wall boundaries on a SINGLE fluid volume. Pick ports by exact centroid
+    in mm or a unique extreme face. Review assumptions and units before solving. Poll the new dm_job.
+    Successful execution does not imply numerical convergence or engineering validity.
+    """
+    if job_id and session_id is None and revision is None:
+        key = jobs.submit_cfd(job_id,flow)
+    elif not job_id and session_id and revision:
+        key = await jobs.submit_live_cfd(session_id,revision,flow)
+        if isinstance(key,dict):
+            return key
+    else:
+        raise ValueError("Choose either a batch job_id or an editor session_id and revision")
+    return await jobs.wait_for(key,wait_seconds)
 
 
 @mcp.tool(annotations=READ)

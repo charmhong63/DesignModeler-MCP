@@ -1,0 +1,8 @@
+{
+  "name": "弯管",
+  "features": [
+    {"kind":"sweep","profile":{"kind":"circle","center":[0,20],"radius":4},"path_plane":"YZ","path":[[20,0],[0,20]],"arc_center":[0,0]},
+    {"kind":"shell","remove_faces":{"indices":[1,2],"expected":2},"thickness":1}
+  ],
+  "exports": ["step", "x_t"]
+}

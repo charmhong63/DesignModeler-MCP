@@ -1,0 +1,36 @@
+# encoding: utf-8
+import os
+import traceback
+import json
+folder = u@@FOLDER@@
+
+
+def progress(message):
+    with open(os.path.join(folder,"progress.log"),"a") as log:
+        log.write(message+"\n")
+
+
+try:
+    progress("Starting Ansys Meshing")
+    template = next(t for t in GetAllVisibleTemplates() if t.Name == "Fluid Flow" and "FLUENT" in t.Solver)
+    system = template.CreateSystem()
+    geometry = system.GetContainer(ComponentName="Geometry")
+    geometry.SetFile(FilePath=u@@INPUT@@)
+    mesh = system.GetContainer(ComponentName="Mesh")
+    mesh.Edit(Interactive=False)
+    try:
+        progress("Generating CFD mesh")
+        mesh.SendCommand(Language="Python",Command=@@COMMAND@@)
+    finally:
+        mesh.Exit()
+    with open(os.path.join(folder,"mesh.json")) as report:
+        data = json.load(report)
+    if "error" in data:
+        raise RuntimeError(data["error"])
+    progress("Exporting Fluent mesh")
+    system.GetComponent(Name="Mesh").Update(AllDependencies=True)
+    Save(FilePath=os.path.join(folder,"mesh.wbpj"),Overwrite=False)
+    progress("Mesh project saved")
+except:
+    with open(os.path.join(folder,"mesh.json"),"w") as report:
+        report.write(json.dumps({"error":traceback.format_exc()}))

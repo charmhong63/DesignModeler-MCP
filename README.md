@@ -8,6 +8,12 @@
 | --- | --- |
 | ![原生视窗中的底板](docs/live-before.png) | ![加高凸台并切出两个长圆孔和两个侧面盲孔](docs/live-after.png) |
 
+| [阵列安装座](examples/bracket.json) | [三截面放样](examples/loft.json) |
+| --- | --- |
+| ![布尔切除后进行倒圆、倒角、镜像和阵列](docs/bracket.png) | ![三截面放样的 DesignModeler 原生视图](docs/loft.png) |
+
+也可以从 [DXF 流道图纸](examples/channel.dxf) 生成实体，调用 Ansys Meshing 和 Fluent 做单流体域稳态层流计算。完整示例见[高级建模与仿真](docs/advanced.md)。
+
 ## 快速开始
 
 准备一台已安装 Ansys Workbench 和 DesignModeler 且有可用许可的 Windows 电脑。安装脚本会查找 Python 3.10 及以上版本，包括 Ansys 自带的 Python。在 PowerShell 中运行以下命令。
@@ -19,7 +25,7 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup.ps1
 .\.venv\Scripts\python.exe .\demo.py --dry-run
 ```
 
-`RemoteSigned` 只对这次启动的 PowerShell 进程生效。安装完成后，最后一条命令会列出 12 个 MCP 工具并生成示例脚本，无需启动 Ansys。按[客户端配置](#客户端配置)接入支持本地 stdio 的 AI 工具。
+使用源码压缩包时，解压后在含有 `setup.ps1` 的目录中运行后两条命令即可。`RemoteSigned` 只对这次启动的 PowerShell 进程生效。最后一条命令会列出 19 个 MCP 工具并生成示例脚本，无需启动 Ansys。按[客户端配置](#客户端配置)接入支持本地 stdio 的 AI 工具。升级后请重跑安装脚本以安装 DXF 依赖，并重启客户端里的 MCP 服务以刷新工具和参数列表。
 
 > **首次实时编辑请使用工程副本。** 服务直接修改当前窗口中的模型。模型路径、特征、几何数据及请求的图像会返回给 AI 客户端。处理保密项目时，请先核实客户端的数据处理方式。
 
@@ -41,19 +47,24 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup.ps1
 | 工具 | 用法 |
 | --- | --- |
 | `dm_live_sessions` | 列出可识别窗口的 `pid`、模型目录、会话编号、单位及忙碌状态。 |
-| `dm_live_attach` | 按 `pid` 读取当前模型。仅有一个窗口时可以省略。返回特征编号、实体属性、`session_id` 和 `revision`。再次调用可读取手工修改后的模型。 |
+| `dm_live_attach` | 按 `pid` 读取当前模型。仅有一个窗口时可以省略。返回特征、草图、尺寸、实体、`session_id` 和 `revision`。再次调用可读取手工修改后的模型。 |
+| `dm_live_topology` | 分页查看实体、面、边、顶点，按中心坐标、法向、范围、编号或所属实体筛选。 |
+| `dm_live_select` | 在原生视窗选中并高亮匹配对象，省略 `selection` 可清空高亮。 |
 | `dm_live_apply` | 使用最新的 `session_id` 和 `revision`，只传要追加的 `features` 数组，每次 1 到 30 项。已有实体时第一步即可打孔或切除。 |
 | `dm_live_depth` | 传入 `session_id`、`revision`、`feature_id` 和正数 `depth_mm`，修改已有定深拉伸的主深度，保留方向。只选读回结果中带 `depth_mm` 的特征。 |
+| `dm_live_sketch` | 读出草图编号后，按名称改驱动尺寸，或按边序号添加尺寸和几何约束。 |
+| `dm_live_save` | 默认备份当前几何和上次保存的工程。可显式保存原生几何或请求 Workbench 保存项目。 |
+| `dm_live_undo` | 用刚才操作返回的 `checkpoint_id` 和最新版本，恢复该次 MCP 编辑前的几何。 |
 | `dm_live_view` | 用 `session_id` 直接获取原生 PNG。默认 `current` 保持相机方向，`iso`、`top`、`front`、`right` 会调整窗口视角并适应模型。 |
 
-两个编辑工具默认在执行后缩放视图以显示整个模型，设置 `fit=false` 可以保留缩放。参数始终用毫米和度。实时模式会保留现有长度单位，支持 XZPlane 和 ZXPlane 两种平面约定。旋转特征需要当前角度单位为度。实测长度单位为 m 和 mm。
+追加特征、修改拉伸和编辑草图后默认缩放到整个模型，设置 `fit=false` 可以保留缩放。参数始终用毫米和度。实时模式会保留现有长度单位，支持 XZPlane 和 ZXPlane 两种平面约定。旋转和圆周阵列要求当前角度单位为度。实测长度单位为 m 和 mm。
 
-**每次编辑都会直接改变当前模型，服务不会自动保存、关闭或回滚。** 发送下一次编辑时，使用上一次成功返回的新版 `revision`。该值根据可读特征和实体信息计算，不能覆盖每一种手工编辑。建模时请避免同时手动操作。
+**实时编辑直接改变当前模型。** 服务会在写入前单独保存几何检查点，默认不覆盖原工程，也不自动回滚。发送下一次编辑时，使用上一次操作返回的新版 `revision`。该值根据可读特征、草图和实体信息计算，不能覆盖每一种手工编辑。建模时请避免同时手动操作。
 
 - `conflict` 表示读到的模型状态已变化，本次写入已拦截。重新检查后再决定如何修改。
 - `partial`、超时或连接中断时，部分操作可能已经生效。先用 `dm_live_attach` 和 `dm_live_view` 核实，不要重复提交全部特征。
 - 实时模式使用本机 Windows COM、DesignModeler 的 ACT 和 JScript 接口。部分接口依赖版本。如果找不到窗口，请确认是 DesignModeler、两个程序处于同一桌面且权限级别相同，并关闭启动提示。其他 Ansys 版本尚未验证。
-- 目前可原位修改定深拉伸的主深度。修改已有草图的任意尺寸、圆角或约束仍需在界面中完成。实时修改不会同步更新批处理的 `model.json` 和旧导出文件。
+- 草图工具支持正值驱动尺寸和常用几何约束。引用尺寸、删除已有约束、任意特征属性编辑仍需使用界面。实时修改不会同步更新批处理的 `model.json` 和旧导出文件。
 
 ## 客户端配置
 
@@ -93,7 +104,9 @@ python -m venv .venv
 | 工具 | 用法 |
 | --- | --- |
 | `dm_info` | 查看 Workbench 路径、输出位置和可用功能。找到程序只代表路径有效，实际建模时才会使用许可。 |
-| `dm_example` | 用 `example="plate"` 或 `"shaft"` 取得可直接传给 `dm_build` 的示例参数。 |
+| `dm_example` | 获取可直接传给 `dm_build` 的示例参数。可选 `plate`、`shaft`、`elbow`、`loft`、`bracket`、`cavity`。 |
+| `dm_drawing` | 解析本地二维 DXF 闭合截面并识别嵌套孔。默认返回建模参数，`build=true` 时新建工程。 |
+| `dm_cfd` | 根据批处理任务或当前窗口的几何副本创建独立 Meshing 工程。默认只划网格，指定迭代数和边界条件后调用 Fluent。 |
 | `dm_build` | 传入 `model` 建模。`dry_run=true` 只校验参数并生成 JScript。`wait_seconds` 取 0 到 45，默认 40。 |
 | `dm_job` | 按 `job_id` 查进度、每步体积变化、实体、文件路径和错误。`include_model=true` 同时返回原参数。 |
 | `dm_list` | 按目录修改时间列出最近任务，`limit` 默认为 10。 |
@@ -127,8 +140,15 @@ python -m venv .venv
 | `hole` | `center` 为起始面圆心，`diameter` 为直径。`depth` 为有符号深度，省略时沿两个方向贯穿全部活动实体，此时忽略轴向起点。轴可选 `X`、`Y`、`Z`，默认 `Z`。 |
 | `extrude` | `profile` 是闭合草图，`depth` 沿剩余全局轴取有符号距离。切除时支持 `"through_all"`。 |
 | `revolve` | `profile` 绕经过草图原点的水平轴 `u` 或竖直轴 `v` 旋转。`angle` 默认为 360，允许反向旋转。 |
+| `sweep`、`loft` | 沿另一平面的折线或圆弧扫掠，或在多个平行截面之间放样。 |
+| `fillet`、`chamfer`、`shell` | 对指定边倒圆或倒角，对实体或移除指定面的实体抽壳。 |
+| `boolean` | 对单独的实体执行合并、求交或相减。相减可保留工具体。 |
+| `linear_pattern`、`circular_pattern`、`mirror` | 对指定实体做线性阵列、绕全局轴圆周阵列、沿基准平面镜像。 |
+| `named_selection`、`share_topology`、`fluid_volume` | 命名选择、合并成多体零件后共享拓扑、用内表面集合填充空腔。 |
+| `import_cad` | 从本地绝对路径导入 STEP 或 Parasolid 实体。 |
 
-- 除孔外，`operation` 可选 `add` 加料、`cut` 切除或 `frozen` 新建冻结实体。默认加料。冻结实体不参与后续切除。
+- 长方体、圆柱、拉伸、旋转、扫掠、放样可用 `operation` 选择 `add` 加料、`cut` 切除或 `frozen` 新建冻结实体。冻结实体不参与普通切除。布尔运算可以单独选取它们。
+- 使用高级特征的批处理会在独立的 Workbench 进程里临时打开交互编辑器。`model.js` 中的 `// ACT` 行记录操作参数，完整执行流程由 `build.wbjn` 驱动。预览阵列或共享拓扑时会重新读入 Parasolid 副本，避免 STL 遗漏阵列实例或共享界面。
 - `plane` 默认为 `XY`。`XY`、`YZ`、`XZ` 的二维点依次表示 (x,y)、(y,z)、(x,z)。`offset` 分别是全局 Z、X、Y 坐标。批处理中的 `XZ` 和 Y 轴圆柱或孔使用 DesignModeler 的 XZPlane 约定。
 - 轮廓支持 `{"kind":"circle","center":[0,0],"radius":4}`、`{"kind":"rectangle","corner":[0,0],"size":[20,8],"corner_radius":4}` 和 `{"kind":"polygon","points":[[0,0],[10,0],[0,6]]}`。第二个轮廓用于长圆槽。多边形自动闭合。
 - 批处理每个工程支持 1 到 150 个特征，多边形最多 256 个顶点。更多输入见[底板](examples/plate.json)和[阶梯轴](examples/shaft.json)。
@@ -144,7 +164,7 @@ python -m venv .venv
 ## 故障排查与测试
 
 - 工作目录支持中文和空格。若 `dm_info` 找不到程序，请检查客户端的 `DM_MCP_RUNWB2`。若模型启动失败，先确认这台电脑可以正常新建 DesignModeler 几何，并查看任务目录下的 `progress.log`、`workbench.log`、`worker.log` 和 `result.json`。
-- 单次批处理限时 300 秒。部分 Windows 客户端退出时会结束子进程。遇到 `interrupted=true` 时取回 `model`，在保持连接的情况下重新提交。通过 `dm_open` 手工编辑时，先在 Workbench 内保存，再关闭客户端。
+- Workbench 批处理阶段限时 300 秒，Fluent 求解阶段另限 600 秒。部分 Windows 客户端退出时会结束子进程。遇到 `interrupted=true` 时取回 `model`，在保持连接的情况下重新提交。通过 `dm_open` 手工编辑时，先在 Workbench 内保存，再关闭客户端。
 - 实时操作只绑定选定的窗口，关闭窗口后无需手工断开。批处理每次创建独立工程。两种模式都只接受结构化建模参数，无需向 Ansys 安装目录写入插件。
 
 ```powershell
@@ -157,12 +177,14 @@ python -m venv .venv
 # 运行离线测试
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
-# 加入真实 Workbench 和独立交互窗口测试，期间会占用本机许可
+# 加入真实 Workbench、独立编辑器和可选的 Meshing / Fluent 测试。需要对应许可
 $env:DM_MCP_TEST_ANSYS = '1'
 $env:DM_MCP_TEST_LIVE = '1'
+$env:DM_MCP_TEST_CFD = '1'
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 Remove-Item Env:DM_MCP_TEST_ANSYS
 Remove-Item Env:DM_MCP_TEST_LIVE
+Remove-Item Env:DM_MCP_TEST_CFD
 ```
 
 实现参考了 [Workbench Geometry 容器接口](https://ansyshelp.ansys.com/public/Views/Secured/corp/v251/en/wb2_js/ContainerName56.html)、[DesignModeler 草图及特征脚本](https://ansyshelp.ansys.com/public/Views/Secured/corp/v251/en/wb_dm/dmScriptFeatures.html) 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。
